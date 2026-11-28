@@ -10,7 +10,7 @@
 //   K  kind='auto' 不算一次拦截
 //   E  带引号的含空格路径不许被切碎
 //   M  多链接文件删掉一个名字不释放字节，体积记 0
-import { mkdtemp, writeFile, mkdir, rm, link, realpath } from 'node:fs/promises'
+import { mkdtemp, writeFile, mkdir, rm, link, realpath, utimes, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../lib/index.js'
@@ -106,6 +106,16 @@ async function endTurn(ctx, agent, turn) {
 
 async function stop(ctx, agent, turn) {
   await ctx.emitSerial('agent/turn-stopping', { agent, turn, signal: new AbortController().signal })
+}
+
+/** 文件还在不在。 */
+async function exists(p) {
+  try {
+    await stat(p)
+    return true
+  } catch {
+    return false
+  }
 }
 
 /** 走完整链路写一个文件：intent → 落盘 → observed（宿主真实顺序）。 */
@@ -308,6 +318,80 @@ async function waitTurnRecord(file, sid, turn, done) {
   check('M · 清单条数照常', sum.reportedTemps === 1, `reportedTemps=${sum.reportedTemps}`)
   check('M · 但体积记 0（inode 还挂在原名下）', sum.reportedBytes === 0, `reportedBytes=${sum.reportedBytes}`)
   await rm(join(root, 'm'), { recursive: true, force: true, maxRetries: 5 })
+}
+
+// ── O：归属判据 —— 只提醒「本会话里模型自己动过手」的临时件 ──────────────────
+// 旧实现按目录整批报：.agent-tmp/ 里任何文件都进 steer 清单，包括别的会话留下的、
+// 用户手工拷进来的。模型被指挥去删一批它从没创建过的东西。
+{
+  const ctx = makeCtx()
+  apply(ctx, { enabled: true, stats: false, logFile: '' })
+  const agent = makeAgent('sess-o1')
+  const tmpDir = join(cwd, '.agent-tmp')
+
+  // 来源未知：本轮一个字都没写过，只是躺在约定目录里。
+  await mkdir(tmpDir, { recursive: true })
+  const ancient = join(tmpDir, 'ancient.log')
+  await writeFile(ancient, 'old')
+  await utimes(ancient, 1600000000, 1600000000)
+
+  await startTurn(ctx, agent, 1)
+  // 本会话真的写过的那一个。
+  const mine = join(tmpDir, 'mine.log')
+  await writeThrough(ctx, agent, mine, 'x')
+  await stop(ctx, agent, 1)
+
+  check('O · 本轮写过的临时件被拦下', agent.steered.length === 1, `steers=${agent.steered.length}`)
+  const text = agent.steered[0]?.content?.[0]?.text ?? ''
+  check('O · 清单里只有自己写的', text.includes('mine.log'), text.slice(0, 80))
+  check('O · 来源未知的不出现', !text.includes('ancient.log'), text.slice(0, 80))
+  await endTurn(ctx, agent, 1)
+
+  // 跨轮累积：下一轮什么都没写，但第 1 轮写的那份还在 → 仍然算「本会话的」。
+  await startTurn(ctx, agent, 2)
+  await stop(ctx, agent, 2)
+  check('O · 跨轮仍认得出本会话写过的', agent.steered.length === 2, `steers=${agent.steered.length}`)
+  const text2 = agent.steered[1]?.content?.[0]?.text ?? ''
+  check('O · 第 2 轮清单含第 1 轮那份', text2.includes('mine.log'), text2.slice(0, 80))
+  check('O · 第 2 轮仍不碰来源未知的', !text2.includes('ancient.log'), text2.slice(0, 80))
+  await endTurn(ctx, agent, 2)
+
+  // 另一个会话看到的是同一个目录：它没写过 mine.log，就不该被叫去删。
+  const other = makeAgent('sess-o2')
+  await startTurn(ctx, other, 1)
+  await stop(ctx, other, 1)
+  check('O · 别的会话不动本会话的产物', other.steered.length === 0, `steers=${other.steered.length}`)
+  await endTurn(ctx, other, 1)
+
+  await rm(join(cwd, '.agent-tmp'), { recursive: true, force: true, maxRetries: 5 })
+}
+
+// ── O2：备份家族的种子也不许用来源不明的文件 ───────────────────────────────
+// 旧实现把目录扫描结果一起塞进 seeds：.agent-tmp/ 里一份来历不明的 x.bak-1 会把 x
+// 拉进家族，凑够 keep 之外的份数后 prune 模式真的会去删它。
+{
+  const ctx = makeCtx()
+  apply(ctx, { enabled: true, stats: false, logFile: '', backupRetention: { keep: 1, mode: 'prune' } })
+  const agent = makeAgent('sess-o3')
+  const tmpDir = join(cwd, '.agent-tmp')
+  await mkdir(tmpDir, { recursive: true })
+
+  // 两份「别人留下的」备份，本轮一个字没写。
+  const stray0 = join(tmpDir, 'stray.txt.bak-0')
+  const stray1 = join(tmpDir, 'stray.txt.bak-1')
+  await writeFile(stray0, 'a')
+  await writeFile(stray1, 'b')
+  await utimes(stray0, 1600000000, 1600000000)
+  await utimes(stray1, 1600000001, 1600000001)
+
+  await startTurn(ctx, agent, 1)
+  await stop(ctx, agent, 1)
+  await endTurn(ctx, agent, 1)
+
+  check('O2 · 来源未知的备份一份都不删', (await exists(stray0)) && (await exists(stray1)),
+    `alive=${[await exists(stray0), await exists(stray1)].join(',')}`)
+  check('O2 · 没有东西可报时也不打扰模型', agent.steered.length === 0, `steers=${agent.steered.length}`)
+  await rm(join(cwd, '.agent-tmp'), { recursive: true, force: true, maxRetries: 5 })
 }
 
 await rm(root, { recursive: true, force: true, maxRetries: 5 })

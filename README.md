@@ -42,11 +42,32 @@ if (turnEnds && this.inbox.nextStep.length === 0) break;
 
 四条通道各自独立判定，命中任意一条即拦。
 
+#### 归属：只报本会话自己动过手的
+
+四条通道共用一条前置判据：**这个路径属于本会话吗**。
+
+`<cwd>/.agent-tmp/` 没有身份信息 —— 同一台机器上跑过的别的会话、别的项目、用户手
+工拷进来的临时件，都躺在同一个目录里。只按「文件躺在哪个目录」判断，插件就会把一批
+模型从没创建过的东西列成清单，指挥它去删。所以归属由行为判定，不由位置判定：本会话
+里出现过的写入/删除痕迹才算，记在 `markCreated` 的跨轮集合里，与会话同寿（单会话上限
+2000 条，超出丢最久没动过的）。
+
+痕迹来源两处，缺一不可：
+
+- `fs/write-intent` / `fs/edit-intent` / `fs/delete-intent` —— 最直接的证据，但只覆盖
+  `dsh-tool-fs` 与 `dsh-tool-str-replace-editor`；
+- `tool/call` + `tool/result` 的实参路径，**过 mtime 容差**后才算 —— 覆盖 `dsh-ops`
+  和第三方工具。读文件不改 mtime，所以「看一眼老临时件」不会被误认成「写过它」。
+
+代价写在这里，别当 bug：插件在会话中途才装上时，之前几轮写的临时件归属未知，不会被
+报出。少报一批（模型自己回头看还能发现）比误报一批（让它删别人的东西）好。
+
 #### 通道 1 — 约定目录（主机制）
 
-临时件放 `<cwd>/.agent-tmp/`（`tmpDirName` 可配）。turn 结束时该目录存在且非空，就拦。
+临时件放 `<cwd>/.agent-tmp/`（`tmpDirName` 可配）。turn 结束时目录存在且非空，且其中
+**至少有一份是本会话自己动过手的**，就拦。
 
-边界清楚：不进这个目录的不算临时件。目录初始为空，没有存量包袱。
+边界清楚：不进这个目录的不算临时件；进来但不是自己写的，也不算。
 
 #### 通道 2 — 本轮写入追踪
 
@@ -72,7 +93,12 @@ turn 结束时只检查**这些路径**里文件名匹配临时件特征的（`p
 
 家族键只认 `.bak` 及其后的 `-` / `.` 分隔：`x` / `x.bak` / `x.bak-<后缀>` / `x.bak.<后缀>` 同族，`x.bakfoo` 不同族。**不假定时间戳格式**：实测命名五花八门（`.bak-0926`、`.bak-1793445543005`、`.bak-autodetect-20261102-080912`、`.bak-purge`、裸 `.bak`），按日期正则解析会漏掉一半。
 
-只处理**本轮碰过的家族**。seeds 来自三个 intent 事件记录加 `.agent-tmp/` 扫描结果，推不出原件名的直接跳过。每个目录只 `readdir` 一次，不扫全盘。
+只处理**本轮碰过的家族**。seeds 来自三个 intent 事件记录，加 `.agent-tmp/` 扫描结果里
+**属于本会话的那部分**（同一个归属判据）。推不出原件名的直接跳过。每个目录只 `readdir`
+一次，不扫全盘。
+
+这一条在 `prune` 模式下是安全前提：`.agent-tmp/` 里一份来历不明的 `x.bak-1` 会把 `x`
+拉进家族，凑够 `keep` 之外的份数之后，插件真会去删它。
 
 两种模式：
 
@@ -118,6 +144,7 @@ turn 结束时只检查**这些路径**里文件名匹配临时件特征的（`p
 ### 明确不做
 
 - **通道 1 / 2 / 4 永不删除任何文件**，只 steer，删不删、留不留由模型判断（交付物、用户文件、`.git`、`node_modules`、`out/`、`dist/`、`build/` 等保护段一律不碰）。只有通道 3 的 `prune` 模式会删，且只删备份副本，四道闸见上。
+- **不碰来源未知的文件**：`.agent-tmp/` 里不是本会话写的一律不报、不删。目录位置不等于归属，判据见上一节。
 - **不做 `git status` 兜底**：大仓库慢，且存量未跟踪文件极多，容易误判。
 - **子会话整段跳过**：`origin === "subagent"` 或 `delegationDepth > 0` 时直接 return，它们的 cwd 可能是别人的工作区。
 - **listener 里不做慢操作**：只有 `readdir` / `stat` / `statSync`（同步的那几次只针对单次工具调用里捞出的有限路径，上界 200），不跑子进程、不扫大目录。`turn-stopping` 是串行 await，慢了会拖住每一次 turn 结束。
@@ -446,8 +473,8 @@ GET /turn-cleanup/stats?sid=…&turn=…          # 单轮记录，null = 这轮
 单元测试用假 ctx 模拟 agent-loop 的调用顺序，不依赖 DSH 运行时：
 
 ```bash
-npm test        # 82 + 42 + 48 + 43 + 17 + 26 = 258 checks passed（本机）
-                # CI 上是 87 + 42 + 48 + 43 + 17 + 26 = 263 —— 见下
+npm test        # 84 + 42 + 48 + 43 + 17 + 35 = 269 checks passed（本机）
+                # CI 上是 89 + 42 + 48 + 43 + 17 + 35 = 274 —— 见下
 npm run verify  # syntax check + test
 ```
 
@@ -455,16 +482,16 @@ npm run verify  # syntax check + test
 
 | 套件 | 覆盖 | 项数 |
 | --- | --- | --- |
-| `test/sim.mjs` | 闸门与通道 1 / 2 / 3 | 82（本机）/ 87（CI） |
+| `test/sim.mjs` | 闸门与通道 1 / 2 / 3、归属判据 | 84（本机）/ 89（CI） |
 | `test/web.mjs` | StatsStore 与 `/turn-cleanup/stats`、体积字段、405 / 400 契约、`bySession`、then-only 的 `ctx.inject`、冷启动 | 42 |
 | `test/client.mjs` | 用假 `window.__ModuleLoader__` 加载真实 bundle，断言 slot 形状、locale 字典、`fmtBytes` 进位、recent 行释放体积 | 48 |
 | `test/report.mjs` | `report_temp_cleanup` 上报、`fs/observed` 体积、账本并发 `load`、坏账本隔离 | 43 |
 | `test/tool-agnostic.mjs` | 通道 4 的不认工具名采集 | 17 |
-| `test/regress.mjs` | `AUDIT-logic.md` 里在别的套件构造不出来的反例：同轮 `gate(N)` + `auto(N+1)` 抢复核点、纯 `auto` 不涨拦截次数、cwd 含空格、多链接体积 | 26 |
+| `test/regress.mjs` | `AUDIT-logic.md` 里在别的套件构造不出来的反例：同轮 `gate(N)` + `auto(N+1)` 抢复核点、纯 `auto` 不涨拦截次数、cwd 含空格、多链接体积、来源未知的临时件与备份都不碰 | 35 |
 
 六份都在 CI 里跑（ubuntu × node 20/22/24，加 windows / macos），七个测试 step 全部带 `if: always()`：一个套件红不该把其余证据一起吞掉。
 
-`sim` 在本机是 82 项、CI 上是 87 项。差的 5 项是场景 11 的符号链接断言——Windows 非管理员建不了 file symlink，本机走一条 `SKIP`（计 1 项通过），runner 上真跑 6 项。**本机比 CI 少 5 项是正常的，反过来才要查。**
+`sim` 在本机是 84 项、CI 上是 89 项。差的 5 项是场景 11 的符号链接断言——Windows 非管理员建不了 file symlink，本机走一条 `SKIP`（计 1 项通过），runner 上真跑 6 项。**本机比 CI 少 5 项是正常的，反过来才要查。**
 
 ### 几组关键回归
 
@@ -487,7 +514,7 @@ npm run verify  # syntax check + test
 | # | 项 | 结果 |
 | --- | --- | --- |
 | 1 | 正例 `probe-*.mjs` 被拦 | ✅ turn 3 拦到 `probe-wi3-*.mjs` |
-| 2 | `.agent-tmp/` 被拦 | ✅ turn 2 拦到 `.agent-tmp/scratch-run.log` |
+| 2 | `.agent-tmp/` 被拦 | ✅ turn 2 拦到本会话写的 `.agent-tmp/scratch-run.log` |
 | 3 | `.xlsx` 交付物不拦 | ✅ 日志 0 次出现，文件保留 |
 | 4 | 存量 `probe-*` 不拦 | ✅ 3 个存量 ps1 全 0 次出现 |
 | 5 | 防抖只 steer 一次 | ✅ 4 文件全不删，第二趟 `tripped=true` 直接 return |

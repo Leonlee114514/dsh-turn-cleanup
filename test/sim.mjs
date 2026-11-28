@@ -211,16 +211,24 @@ const r1 = await scenario('1 正例 probe-test', {
 })
 console.log('   steer 文案:\n' + (r1.steered[0]?.content[0].text ?? '').split('\n').map((l) => '     ' + l).join('\n'))
 
-// 2 约定目录
-await scenario('2 约定目录 .agent-tmp', {
+// 2 约定目录：只报「本会话里模型自己写过」的那个，预置的老文件不碰。
+//
+// 这条同时是归属判据的主用例：junk.log 走 files（fs/write-intent → markCreated），
+// ancient.log 只在 setup 里预置、本轮一个字都没写过 —— 它属于「来源未知」，
+// 报出去就是在指挥模型删别人的东西。
+const r2 = await scenario('2 约定目录只报本会话写过的', {
   root: base + '/s2',
   setup: async () => {
     await mkdir(join(base, 's2', '.agent-tmp'), { recursive: true })
-    await writeFile(join(base, 's2', '.agent-tmp', 'junk.log'), 'x')
+    await writeFile(join(base, 's2', '.agent-tmp', 'ancient.log'), 'x')
   },
+  files: ['.agent-tmp/junk.log'],
   expectSteer: true,
-  expectFiles: ['.agent-tmp/junk.log']
+  expectFiles: ['.agent-tmp/junk.log', '.agent-tmp/ancient.log']
 })
+const t2 = r2.steered[0]?.content[0].text ?? ''
+check('2 本会话写过的临时件被报出', t2.includes('.agent-tmp/junk.log'), t2.slice(0, 80))
+check('2 预置的老临时件不被报出', !t2.includes('ancient.log'), t2.slice(0, 80))
 
 // 3 交付物反例
 await scenario('3 反例 交付物 .xlsx', {
@@ -648,12 +656,15 @@ await scenario('22 fs/delete-intent 不误报', {
 }
 
 // 30 tmpDirName 反斜杠归一成 posix；绝对路径 / 盘符回落默认目录。
+//
+// 这两条验的是「目录名字怎么解析」，不是「谁写的」—— 所以文件必须走 files（发
+// fs/write-intent），才会被认成本会话产物。v0.8.3 之前它们靠 setup 预置，
+// 归属判定收紧后就报不出来了。
 {
   const root = base + '/s30a'
-  await mkdir(join(root, 'tmp/agent'), { recursive: true })
-  await writeFile(join(root, 'tmp/agent/junk.log'), 'x')
   const r = await scenario('30a tmpDirName 反斜杠可用', {
     root,
+    files: ['tmp/agent/junk.log'],
     expectSteer: true,
     config: { tmpDirName: 'tmp\\agent' }
   })
@@ -662,11 +673,9 @@ await scenario('22 fs/delete-intent 不误报', {
 }
 {
   const root = base + '/s30b'
-  await mkdir(join(root, '.agent-tmp'), { recursive: true })
-  await writeFile(join(root, '.agent-tmp/junk.log'), 'x')
-  await writeFile(join(root, 'probe-no.mjs'), 'x')
   const r = await scenario('30b 盘符绝对路径回落默认', {
     root,
+    files: ['.agent-tmp/junk.log'],
     expectSteer: true,
     config: { tmpDirName: 'D:\\x' }
   })
