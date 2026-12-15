@@ -4,6 +4,44 @@
 每条写「为什么」而不只是「改了什么」—— 这个插件的坑大多来自 DSH 宿主的隐式约定，
 不记下来下次还会踩。
 
+## [0.8.4] - 2026-12-16
+
+适配 DSH 0.3.0-rc.2（npm `latest` / `next`）。审计了整个宿主接口面，
+只有一处需要改；顺带把一条失实的统计口径说明修正了。
+
+### Fixed · stats 路由在 DSH >= 0.2.2-rc.2 上会被宿主准入拦成 503
+
+`webServer.register()` 的路由从 0.2.2-rc.2 起默认 `auth: 'required'`
+（`connection-page-peer` 升级指南）。宿主的 `authorize()` 对 required + 无 Peer
+返回 `{ kind: 'deny', status: 503 }`，浏览器端对 `/turn-cleanup/stats` 的 fetch
+于是全部失败，面板（统计卡、最近拦截、按会话、turn 徽章）在 0.3.0-rc.2 上不显示数据。
+修复是显式声明 `auth: 'anonymous'`——该路由只读（GET/HEAD）、只返回聚合数字、
+不泄漏内部异常文本，与 `dsh-client-modules` 自己的 bundle 路由同一写法；
+老宿主忽略未知字段，0.2.1-rc.5 / 0.2.2-rc.2 行为不变。
+`test/web.mjs` 新增一条断言钉住 `auth === 'anonymous'`。
+
+### Changed · 面板 `cardFreedHint` 措辞与实现对齐
+
+「已释放空间」计入的是「本轮碰过、到 turn 结束时确实不在的文件」，不限临时件
+（含模型问过后删掉的下载包 / 构建产物）。中英文 hint 删掉「临时件」限定。
+
+### 0.3.0-rc.2 兼容性审计结论（无其他改动）
+
+对照 npm 上的 0.3.0-rc.2 包源码逐个核对，以下接口面在 0.2.1-rc.5 → 0.3.0-rc.2
+间语义不变、插件无需改动：
+
+- `session/event` 的 `turn/start`、`turn/end`、`tool/call`、`tool/result`，以及
+  `session/disposed`、`agent/turn-stopping`（agent-loop 仍在 `turn/end` 提交前串行 await）。
+- `fs/write-intent` / `fs/edit-intent` / `fs/delete-intent` / `fs/observed` 的签名与
+  `{ prepend: true }` 监听选项（cordis 4.2.0 仍支持）。
+- `ctx.effect`、then-only 的 `ctx.inject()`、`webServer.register()` 的注册/清理语义。
+- `workingDirectory` 服务 `get(session)`，`workingDirectoryProjectionHandle.stateOf` 回落 `defaultDirectory`。
+- 客户端 `dsh.client` manifest（`platform: string` + 可选 `inject`）解析规则不变；
+  `dsh-client-modules` 的 `graph/dirty/flush` 自救路径仍在（`flush` 仍同步）。
+- 两个 slot：`conversation.chat.turnTail`（owner 仍带 `turn.turn`）与
+  `settings.section`（仍在 `ui-settings-general` 中声明）；`locale.register/bind` 不变。
+- `ctx.tools.register(tool)` 仍校验 `assertToolDefinition`，插件报告工具的 形状有效。
+
 ## [0.8.3] - 2026-11-29
 
 一条行为语义的修正：**只提醒模型清理它自己在本会话里创建的临时文件**。

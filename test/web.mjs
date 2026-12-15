@@ -110,6 +110,9 @@ check('apply 在 then-only thenable 下不抛', applyError === null,
 check('注册了 /turn-cleanup/stats 路由', routes.length === 1 && routes[0].path === '/turn-cleanup/stats',
   routes.map((r) => `${r.kind}:${r.path}`).join(','))
 check('路由是 exact', routes[0]?.kind === 'exact', String(routes[0]?.kind))
+// DSH 0.2.2-rc.2 起 webServer.register 的路由 auth 默认 'required'：不显式声明匿名时，
+// 宿主 authorize() 对 required + 无 peer 返回 503，浏览器面板 fetch 直接被拦。
+check('路由显式声明 auth=anonymous', routes[0]?.auth === 'anonymous', String(routes[0]?.auth))
 
 // 冷启动自救：apply 时 clientModules 的 fiber 还没 ACTIVE（reflect.get strict 返回 undefined），
 // 所以 apply 必须走 ctx.inject 等它就绪，而不是同步 ctx.get 一下就放弃。

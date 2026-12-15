@@ -457,8 +457,11 @@ GET /turn-cleanup/stats?sid=…&turn=…          # 单轮记录，null = 这轮
 | --- | --- | --- | --- |
 | 0.2.1-rc.5 | 4.0.5 | ✅ | 基线 |
 | 0.2.2-rc.2 | 4.1.0 | ✅ | `ctx.inject()` 变 then-only；`client-modules` 删掉 `pkgMeta` 缓存 |
+| 0.3.0-rc.2 | 4.2.0 | ✅ | `webServer` 路由默认 `auth: 'required'`；stats 路由显式 `auth: 'anonymous'` |
 
-依赖的钩子在这两个版本里语义一致：`session/event`（`turn/start` / `turn/end` / `tool/call` / `tool/result`）、`session/disposed`、`fs/write-intent` / `fs/edit-intent` / `fs/delete-intent`、`fs/observed`、`agent/turn-stopping`、`agent.steer` / `agent.followup`、`ctx.webServer.register`、`ctx.effect`，以及可选的 `workingDirectory` 服务（存在就用它取运行时 cwd，不存在退回 `session.header.cwd`）。
+依赖的钩子在这些版本里语义一致：`session/event`（`turn/start` / `turn/end` / `tool/call` / `tool/result`）、`session/disposed`、`fs/write-intent` / `fs/edit-intent` / `fs/delete-intent`、`fs/observed`、`agent/turn-stopping`、`agent.steer` / `agent.followup`、`ctx.webServer.register`、`ctx.effect`，以及可选的 `workingDirectory` 服务（存在就用它取运行时 cwd，不存在退回 `session.header.cwd`）。
+
+`webServer.register()` 的路由从 0.2.2-rc.2 起默认 `auth: 'required'`，`authorize()` 对 required + 无 Peer 直接 503（0.3.0-rc.2 实测）。`/turn-cleanup/stats` 只读、只返回聚合数字，所以显式声明 `auth: 'anonymous'`，老宿主忽略该字段。
 
 `session/event` 是通道 4 的立足点：宿主对**每个**已提交事件都同步派发 `(session, event)` 给所有监听器（`collectSessionCallbacks` → `invokeContainedSessionObservers`），`tool/call` / `tool/result` 也在其中，所以不必依赖任何具体工具的实现。
 
@@ -473,8 +476,8 @@ GET /turn-cleanup/stats?sid=…&turn=…          # 单轮记录，null = 这轮
 单元测试用假 ctx 模拟 agent-loop 的调用顺序，不依赖 DSH 运行时：
 
 ```bash
-npm test        # 84 + 42 + 48 + 43 + 17 + 35 = 269 checks passed（本机）
-                # CI 上是 89 + 42 + 48 + 43 + 17 + 35 = 274 —— 见下
+npm test        # 84 + 43 + 48 + 43 + 17 + 35 = 270 checks passed（本机）
+                # CI 上是 89 + 43 + 48 + 43 + 17 + 35 = 275 —— 见下
 npm run verify  # syntax check + test
 ```
 
@@ -483,7 +486,7 @@ npm run verify  # syntax check + test
 | 套件 | 覆盖 | 项数 |
 | --- | --- | --- |
 | `test/sim.mjs` | 闸门与通道 1 / 2 / 3、归属判据 | 84（本机）/ 89（CI） |
-| `test/web.mjs` | StatsStore 与 `/turn-cleanup/stats`、体积字段、405 / 400 契约、`bySession`、then-only 的 `ctx.inject`、冷启动 | 42 |
+| `test/web.mjs` | StatsStore 与 `/turn-cleanup/stats`、体积字段、405 / 400 契约、`bySession`、then-only 的 `ctx.inject`、冷启动、`auth: 'anonymous'` | 43 |
 | `test/client.mjs` | 用假 `window.__ModuleLoader__` 加载真实 bundle，断言 slot 形状、locale 字典、`fmtBytes` 进位、recent 行释放体积 | 48 |
 | `test/report.mjs` | `report_temp_cleanup` 上报、`fs/observed` 体积、账本并发 `load`、坏账本隔离 | 43 |
 | `test/tool-agnostic.mjs` | 通道 4 的不认工具名采集 | 17 |
