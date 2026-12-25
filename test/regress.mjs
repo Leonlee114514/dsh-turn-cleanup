@@ -10,7 +10,7 @@
 //   K  kind='auto' 不算一次拦截
 //   E  带引号的含空格路径不许被切碎
 //   M  多链接文件删掉一个名字不释放字节，体积记 0
-import { mkdtemp, writeFile, mkdir, rm, link, realpath, utimes, stat } from 'node:fs/promises'
+import { mkdtemp, writeFile, mkdir, rm, link, realpath, utimes, stat, readdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../lib/index.js'
@@ -392,6 +392,190 @@ async function waitTurnRecord(file, sid, turn, done) {
     `alive=${[await exists(stray0), await exists(stray1)].join(',')}`)
   check('O2 · 没有东西可报时也不打扰模型', agent.steered.length === 0, `steers=${agent.steered.length}`)
   await rm(join(cwd, '.agent-tmp'), { recursive: true, force: true, maxRetries: 5 })
+}
+
+// ── R1/R2：备份家族由备份通道独占，保留份不能被临时段再催删 ────────────────────
+// 旧实现：*.bak-* 同时命中临时模式，本轮写出的 5 份会被整体列进临时段。steer 下与
+// 「不要动最近 3 份」直接矛盾；prune 删掉超量 2 份后，又把留下的 3 份叫「临时件」。
+for (const mode of ['steer', 'prune']) {
+  const dir = join(root, `r1-${mode}`)
+  await mkdir(dir, { recursive: true })
+  const ctx = makeCtx()
+  apply(ctx, { enabled: true, stats: false, logFile: '', messageLocale: 'zh', backupRetention: { keep: 3, mode } })
+  const agent = makeAgent(`sess-r1-${mode}`, dir)
+  const t0 = Date.now() - 120000
+  await startTurn(ctx, agent, 1)
+  await writeThrough(ctx, agent, join(dir, 'data.yml'), 'original')
+  for (let i = 1; i <= 5; i += 1) {
+    const p = join(dir, `data.yml.bak-${i}`)
+    await writeThrough(ctx, agent, p, `body-${i}`)
+    await utimes(p, new Date(t0 + i * 1000), new Date(t0 + i * 1000))
+  }
+  await stop(ctx, agent, 1)
+  const text = agent.steered[0]?.content?.[0]?.text ?? ''
+  const names = (await readdir(dir)).filter((n) => n !== 'data.yml').sort()
+  if (mode === 'steer') {
+    check('R1 steer · 保留备份不再出现在临时段', !text.includes('收尾前清场'), text.split('\n')[0] || '(no message)')
+    check('R1 steer · 仍只把最旧两份列为超量',
+      text.includes('备份超量') && text.includes('data.yml.bak-1') && text.includes('data.yml.bak-2') &&
+      !text.includes('data.yml.bak-3') && !text.includes('data.yml.bak-4') && !text.includes('data.yml.bak-5'),
+      text.replaceAll('\n', ' | ').slice(0, 160))
+    check('R1 steer · 一份都没删', names.length === 5, names.join(','))
+  } else {
+    check('R2 prune · 自动删最旧两份、留最新三份',
+      names.join(',') === 'data.yml.bak-3,data.yml.bak-4,data.yml.bak-5', names.join(',') || '-')
+    check('R2 prune · 删完即无残留，不再 steer', agent.steered.length === 0,
+      `steers=${agent.steered.length} ${text.replaceAll('\n', ' | ').slice(0, 100)}`)
+  }
+}
+
+// ── R3：mtime 全部相等且横跨 keep 边界 → 无法证明谁更旧，整族一份都不 prune ──────
+{
+  const dir = join(root, 'r3')
+  await mkdir(dir, { recursive: true })
+  const same = new Date(1700000300000)
+  await writeFile(join(dir, 'cfg.txt'), 'original')
+  for (let i = 1; i <= 5; i += 1) {
+    const p = join(dir, `cfg.txt.bak-${i}`)
+    await writeFile(p, `generation-${i}`)
+    await utimes(p, same, same)
+  }
+  const ctx = makeCtx()
+  apply(ctx, { enabled: true, stats: false, logFile: '', backupRetention: { keep: 2, mode: 'prune' } })
+  const agent = makeAgent('sess-r3', dir)
+  await startTurn(ctx, agent, 1)
+  await writeThrough(ctx, agent, join(dir, 'cfg.txt'), 'original')
+  await stop(ctx, agent, 1)
+  const names = (await readdir(dir)).filter((n) => n.includes('.bak-')).sort()
+  check('R3 等 mtime 横跨保留边界 · 一份都不删（不能借字典序留旧删新）', names.length === 5, names.join(',') || '-')
+  check('R3 等 mtime 横跨保留边界 · 不把无法判断的备份推给模型', agent.steered.length === 0,
+    `steers=${agent.steered.length}`)
+}
+
+// ── R4：mtime 相等只发生在保留区内，边界之外严格更旧的仍可安全删除 ─────────────
+{
+  const dir = join(root, 'r4')
+  await mkdir(dir, { recursive: true })
+  const t0 = 1700000400
+  await writeFile(join(dir, 'mix.txt'), 'original')
+  const mtimes = { 1: t0 - 100, 2: t0, 3: t0, 4: t0, 5: t0 + 100 }
+  for (let i = 1; i <= 5; i += 1) {
+    const p = join(dir, `mix.txt.bak-${i}`)
+    await writeFile(p, `generation-${i}`)
+    await utimes(p, mtimes[i], mtimes[i])
+  }
+  const ctx = makeCtx()
+  apply(ctx, { enabled: true, stats: false, logFile: '', backupRetention: { keep: 2, mode: 'prune' } })
+  const agent = makeAgent('sess-r4', dir)
+  await startTurn(ctx, agent, 1)
+  await writeThrough(ctx, agent, join(dir, 'mix.txt'), 'original')
+  await stop(ctx, agent, 1)
+  const names = (await readdir(dir)).filter((n) => n.includes('.bak-')).sort()
+  check('R4 只在保留区打平 · 严格更旧的 bak-1 仍被清理', !names.includes('mix.txt.bak-1'), names.join(',') || '-')
+  check('R4 只在保留区打平 · 边界同时间的 bak-2/3/4 与最新 bak-5 全留',
+    names.join(',') === 'mix.txt.bak-2,mix.txt.bak-3,mix.txt.bak-4,mix.txt.bak-5', names.join(',') || '-')
+  check('R4 清理完成后不 steer', agent.steered.length === 0, `steers=${agent.steered.length}`)
+}
+
+// ── R5：README 真实命名 .bak-autodetect-YYYYMMDD-HHMMSS 经 shell 创建也要入家族 ──
+{
+  const dir = join(root, 'r5')
+  await mkdir(dir, { recursive: true })
+  const t0 = Date.now() - 120000
+  await writeFile(join(dir, 'cordis.patch.yml'), 'original')
+  await utimes(join(dir, 'cordis.patch.yml'), new Date(t0), new Date(t0))
+  for (let i = 1; i <= 3; i += 1) {
+    const p = join(dir, `cordis.patch.yml.bak-${i}`)
+    await writeFile(p, `old-${i}`)
+    await utimes(p, new Date(t0 + i * 1000), new Date(t0 + i * 1000))
+  }
+  const ctx = makeCtx()
+  apply(ctx, { enabled: true, stats: false, logFile: '', messageLocale: 'zh' })
+  const agent = makeAgent('sess-r5', dir)
+  await startTurn(ctx, agent, 1)
+  const freshName = 'cordis.patch.yml.bak-autodetect-20261102-080912'
+  await callTool(ctx, agent, 1, 'bash', { command: `cp cordis.patch.yml ${freshName}` }, async () => {
+    await writeFile(join(dir, freshName), 'new-snapshot')
+    await utimes(join(dir, freshName), new Date(), new Date())
+  })
+  await stop(ctx, agent, 1)
+  const text = agent.steered[0]?.content?.[0]?.text ?? ''
+  check('R5 长后缀新备份经 shell 创建后家族被看见', text.includes('备份超量') && text.includes('cordis.patch.yml.bak-1'),
+    text.replaceAll('\n', ' | ').slice(0, 140) || '(no message)')
+  check('R5 新备份算保留份，不进临时段也不进超量段',
+    !text.includes('收尾前清场') && !text.includes('autodetect'), text.replaceAll('\n', ' | ').slice(0, 140))
+}
+
+// ── R6：无扩展名的约定前缀临时件（shell 重定向创建）同样不能漏 ─────────────────
+{
+  const dir = join(root, 'r6')
+  await mkdir(dir, { recursive: true })
+  const ctx = makeCtx()
+  apply(ctx, { enabled: true, stats: false, logFile: '', messageLocale: 'zh' })
+  const agent = makeAgent('sess-r6', dir)
+  await startTurn(ctx, agent, 1)
+  await callTool(ctx, agent, 1, 'bash', { command: 'printf hi > tmp-note' }, async () => {
+    await writeFile(join(dir, 'tmp-note'), 'hi')
+  })
+  await stop(ctx, agent, 1)
+  const text = agent.steered[0]?.content?.[0]?.text ?? ''
+  check('R6 扩展名为空但命中 tmp-* 的 shell 产物被报出', text.includes('tmp-note'), text.replaceAll('\n', ' | ').slice(0, 100) || '(no message)')
+}
+
+// ── R7：cd 到单段相对目录后写入 .agent-tmp，归属必须成立 ───────────────────────
+{
+  const dir = join(root, 'r7')
+  await mkdir(join(dir, '.agent-tmp'), { recursive: true })
+  const ctx = makeCtx()
+  apply(ctx, { enabled: true, stats: false, logFile: '', messageLocale: 'zh' })
+  const agent = makeAgent('sess-r7', dir)
+  await startTurn(ctx, agent, 1)
+  await callTool(ctx, agent, 1, 'bash', { command: 'cd .agent-tmp && printf hi > probe-out.txt' }, async () => {
+    await writeFile(join(dir, '.agent-tmp', 'probe-out.txt'), 'hi')
+  })
+  await stop(ctx, agent, 1)
+  const text = agent.steered[0]?.content?.[0]?.text ?? ''
+  check('R7 cd 单段相对目录后写入的约定目录文件被认领', text.includes('.agent-tmp/probe-out.txt'),
+    text.replaceAll('\n', ' | ').slice(0, 120) || '(no message)')
+}
+
+// ── R8：Windows 大小写不敏感的文件系统上，同一家族不能因拼写分裂 ───────────────
+if (process.platform === 'win32') {
+  const dir = join(root, 'r8')
+  await mkdir(dir, { recursive: true })
+  const t0 = Date.now() - 120000
+  await writeFile(join(dir, 'Config.yml'), 'original')
+  await utimes(join(dir, 'Config.yml'), new Date(t0), new Date(t0))
+  for (let i = 1; i <= 3; i += 1) {
+    const p = join(dir, `Config.yml.bak-${i}`)
+    await writeFile(p, `old-${i}`)
+    await utimes(p, new Date(t0 + i * 1000), new Date(t0 + i * 1000))
+  }
+  const ctx = makeCtx()
+  apply(ctx, { enabled: true, stats: false, logFile: '', messageLocale: 'zh' })
+  const agent = makeAgent('sess-r8', dir)
+  await startTurn(ctx, agent, 1)
+  // fs 服务给的是盘上规范大小写（Config.yml），且本轮确实改过原件 → 一个 seed。
+  await writeThrough(ctx, agent, join(dir, 'Config.yml'), 'original-edited')
+  // shell 以全小写绝对路径访问同一目录、写出第 4 份 → 另一组拼写的 seed。
+  // 两个 seed 指向同一目录／同一家族，planBackups 必须按 fold 后只处理一次。
+  const aliasOriginal = join(dir, 'Config.yml').toLowerCase()
+  const aliasBackup = join(dir, 'config.yml.bak-4').toLowerCase()
+  await callTool(ctx, agent, 1, 'bash', { command: `cp "${aliasOriginal}" "${aliasBackup}"` }, async () => {
+    await writeFile(join(dir, 'config.yml.bak-4'), 'new-snapshot')
+    await utimes(join(dir, 'config.yml.bak-4'), new Date(), new Date())
+  })
+  await stop(ctx, agent, 1)
+  const text = agent.steered[0]?.content?.[0]?.text ?? ''
+  check('R8 Windows 混合大小写 · 同族 4 份被合并计数并报出真正的旧份',
+    text.includes('备份超量') && text.includes('Config.yml.bak-1'),
+    text.replaceAll('\n', ' | ').slice(0, 140) || '(no message)')
+  check('R8 Windows 混合大小写 · 新备份与保留份不进临时段',
+    !text.includes('收尾前清场') && !text.includes('config.yml.bak-4'), text.replaceAll('\n', ' | ').slice(0, 140))
+  check('R8 Windows 目录别名 · 同一家族只出一个 plan，超量条目不重复',
+    text.split('Config.yml.bak-1').length - 1 === 1, `occurrences=${text.split('Config.yml.bak-1').length - 1}`)
+} else {
+  check('R8 Windows 大小写折叠 · 非 win32 跳过', true, 'SKIP: win32-only case folding')
 }
 
 await rm(root, { recursive: true, force: true, maxRetries: 5 })

@@ -97,6 +97,12 @@ turn 结束时只检查**这些路径**里文件名匹配临时件特征的（`p
 **属于本会话的那部分**（同一个归属判据）。推不出原件名的直接跳过。每个目录只 `readdir`
 一次，不扫全盘。
 
+**备份只管备份**：`backupRetention.enabled` 时，凡能被识别为 `.bak` 家族成员的文件都由本通道
+独占，不再进入通道 2 的临时清单。还在 `keep` 配额内的保留份、以及原件缺失而被保守跳过的
+整族备份，都不会被临时段以「本轮留下的临时件，删掉」再次催删。`enabled: false` 时才退回
+普通文件名模式处理。Windows 上家族比较不区分大小写，`Config.yml.bak-1` 与
+`config.yml.bak-4` 属于同一原件。
+
 这一条在 `prune` 模式下是安全前提：`.agent-tmp/` 里一份来历不明的 `x.bak-1` 会把 `x`
 拉进家族，凑够 `keep` 之外的份数之后，插件真会去删它。
 
@@ -112,7 +118,7 @@ turn 结束时只检查**这些路径**里文件名匹配临时件特征的（`p
 3. **不在保护段，且在工作区之内**。默认保护段 `.git` / `node_modules` / `out` / `dist` / `build` / `target` / `vendor` / `.venv` / `__pycache__`，可用 `protectedSegments` 整体替换。
 4. **每轮删除条数上限**（`maxPrunePerTurn`，默认 50）。
 
-刻意**不做**「备份比原件新就不删」：备份是某个历史状态的副本，原件比它新才是常态；原件比备份旧，往往意味着模型反复备份却一直没改原件，那正是要清的重复副本。而删的永远是最旧的那几份，最新 `keep` 份一律不动，价值损失有上界。
+刻意**不做**「备份比原件新就不删」：备份是某个历史状态的副本，原件比它新才是常态；原件比备份旧，往往意味着模型反复备份却一直没改原件，那正是要清的重复副本。淘汰按 mtime，而且**只在能证明严格更旧时动手**：最新 `keep` 份与保留边界上 mtime 并列的整组一律保留，文件名排序只用于稳定输出，不当新旧依据。FAT/exFAT/SMB 的粗粒度时间戳或 `cp -p`、解压保留时间戳会让多份备份撞在同一时刻；这时宁可暂时多留，也不会借字典序删掉较新版本。边界之外严格更旧的成员仍按正常配额清理。
 
 #### 通道 4 — 与工具无关的采集
 
@@ -120,7 +126,7 @@ turn 结束时只检查**这些路径**里文件名匹配临时件特征的（`p
 
 通道 4 不认工具名、不认参数键名，只认 `session/event` 里的 `tool/call` 加 `tool/result`：
 
-1. `tool/call` 时把实参里所有像路径的字符串捞出来（递归扫值，跳过 `content` / `text` / `patch` 这类正文键；命令串按空白切开并跟踪 `cd` / `pushd` 换基准目录）。
+1. `tool/call` 时把实参里所有像路径的字符串捞出来（递归扫值，跳过 `content` / `text` / `patch` 这类正文键；命令串按空白切开并跟踪 `cd` / `pushd` 换基准目录，单段相对目录如 `cd .agent-tmp`、`cd ..` 及连续 `cd` 都按新目录解析）。裸词除常见短扩展名外，备份形态（含 `.bak-autodetect-YYYYMMDD-HHMMSS` 这类长后缀）与命中配置 `patterns` 的无扩展名临时件（如 `tmp-note`）也直接收，不再被「像不像扩展名」的长度阈值丢掉。
 2. `tool/result` 时对每个候选 `stat`，**mtime 在本轮开始之后的**才算「本轮碰过」。读文件不改 mtime，写文件一定改，这条判据把 `read` / `grep` / `glob` 顺手扫到的老文件挡在外面，不需要知道调用的是哪个工具。
 3. `tool/call` 那一刻同步拍一次体积。宿主的 `invokeContainedSessionObservers` 不 `await` 监听器，工具本体紧接着执行；`rm -f x` 从发起到删完只有几毫秒，任何 `await` 都会让快照落在删除之后。这次快照只用于「已释放空间」记账，不进 steer 清单。
 
@@ -252,7 +258,7 @@ cordis_inspect_query → host / Config / listConfigs, name: dsh-turn-cleanup
 | `steerMode` | `followup` | 交付方式：`followup` 另开一轮；`steer` 同轮多跑一步（见下） |
 | `stats` | `true` | `false` → 不记账、不装 `/turn-cleanup/stats` 端点 |
 | `statsFile` | `""` | 账本路径；留空 = `logFile` 同目录的 `turn-cleanup-stats.json` |
-| `backupRetention.enabled` | `true` | `false` → 整个通道 3 关闭 |
+| `backupRetention.enabled` | `true` | `false` → 整个通道 3 关闭，`.bak-*` 只按普通临时模式处理；启用时 `.bak` 家族成员由通道 3 独占，不再进入临时清单 |
 | `backupRetention.keep` | `3` | 同一原件保留几份，1..20。`0` / 负数 / 非数字一律回落 `3`（不是夹成 1） |
 | `backupRetention.mode` | `steer` | `steer` 只列清单；`prune` 插件自己删 |
 | `backupRetention.requireOriginalPresent` | `true` | 原件不在的家族整族跳过 |
@@ -338,7 +344,7 @@ prune-limit  session=<id> turn=2 cwd=<cwd> limit=1 deleted=1
 
 - `prune` → `logger.info`：真删掉的清单，`bytes` 取自**删除前**的 `lstat().size`；
 - `prune-failed` → `logger.warn`：`unlink` 抛错的条目，括号里是 `error.code`（没有 code 时退到 `error.message`）；
-- `prune-limit` → `logger.warn`：撞到 `maxPrunePerTurn` 就停下，本轮不再删。没删完的备份下一轮仍会被列为超量，不会漏掉。
+- `prune-limit` → `logger.warn`：撞到 `maxPrunePerTurn` 就停下，本轮不再删；没删完的备份仍留在本轮 steer 清单里由模型接手。自动 prune 没有跨轮待办：下一轮只有该家族再次被本轮碰到时才会继续判定，不应当它是后台队列。
 
 三条同样写进 `logFile`。写日志失败一律静默——落盘只是取证旁路，不能因为路径不可写而拖住 turn 边界。
 
@@ -476,8 +482,8 @@ GET /turn-cleanup/stats?sid=…&turn=…          # 单轮记录，null = 这轮
 单元测试用假 ctx 模拟 agent-loop 的调用顺序，不依赖 DSH 运行时：
 
 ```bash
-npm test        # 84 + 43 + 48 + 43 + 17 + 35 = 270 checks passed（本机）
-                # CI 上是 89 + 43 + 48 + 43 + 17 + 35 = 275 —— 见下
+npm test        # 85 + 43 + 48 + 43 + 17 + 52 = 288 checks passed（本机）
+                # CI 上是 90 + 43 + 48 + 43 + 17 + 52 = 293 —— 见下
 npm run verify  # syntax check + test
 ```
 
@@ -485,16 +491,16 @@ npm run verify  # syntax check + test
 
 | 套件 | 覆盖 | 项数 |
 | --- | --- | --- |
-| `test/sim.mjs` | 闸门与通道 1 / 2 / 3、归属判据 | 84（本机）/ 89（CI） |
+| `test/sim.mjs` | 闸门与通道 1 / 2 / 3、归属判据 | 85（本机）/ 90（CI） |
 | `test/web.mjs` | StatsStore 与 `/turn-cleanup/stats`、体积字段、405 / 400 契约、`bySession`、then-only 的 `ctx.inject`、冷启动、`auth: 'anonymous'` | 43 |
 | `test/client.mjs` | 用假 `window.__ModuleLoader__` 加载真实 bundle，断言 slot 形状、locale 字典、`fmtBytes` 进位、recent 行释放体积 | 48 |
 | `test/report.mjs` | `report_temp_cleanup` 上报、`fs/observed` 体积、账本并发 `load`、坏账本隔离 | 43 |
 | `test/tool-agnostic.mjs` | 通道 4 的不认工具名采集 | 17 |
-| `test/regress.mjs` | `AUDIT-logic.md` 里在别的套件构造不出来的反例：同轮 `gate(N)` + `auto(N+1)` 抢复核点、纯 `auto` 不涨拦截次数、cwd 含空格、多链接体积、来源未知的临时件与备份都不碰 | 35 |
+| `test/regress.mjs` | `AUDIT-logic.md` 里在别的套件构造不出来的反例：同轮 `gate(N)` + `auto(N+1)` 抢复核点、纯 `auto` 不涨拦截次数、cwd 含空格、多链接体积、来源未知的临时件与备份都不碰；以及 0.8.5 的判定反例：保留备份不进临时段、等 mtime 不借字典序删新、长后缀 shell 备份、无扩展名 `tmp-*`、单段 `cd`、Windows 大小写家族与目录别名去重 | 52 |
 
 六份都在 CI 里跑（ubuntu × node 20/22/24，加 windows / macos），七个测试 step 全部带 `if: always()`：一个套件红不该把其余证据一起吞掉。
 
-`sim` 在本机是 84 项、CI 上是 89 项。差的 5 项是场景 11 的符号链接断言——Windows 非管理员建不了 file symlink，本机走一条 `SKIP`（计 1 项通过），runner 上真跑 6 项。**本机比 CI 少 5 项是正常的，反过来才要查。**
+`sim` 在本机是 85 项、CI 上是 90 项。差的 5 项是场景 11 的符号链接断言——Windows 非管理员建不了 file symlink，本机走一条 `SKIP`（计 1 项通过），runner 上真跑 6 项。**本机比 CI 少 5 项是正常的，反过来才要查。**
 
 ### 几组关键回归
 
@@ -508,7 +514,8 @@ npm run verify  # syntax check + test
 - `scanDepth: 4` 报到第 4 层、第 5 层不报；`tmpDirName: '../escape'` 越界后被 `insideCwd` 拦下；
 - `tmpDirName: 'tmp\\agent'` 归一成 posix 后仍命中，`'D:\\x'` 回落 `.agent-tmp`；
 - `mtimeToleranceMs: 0` 时刚被改过的文件不算老文件，默认 2000 时算；
-- `maxPrunePerTurn: 1` 时只删 1 份并留 `prune-limit` 日志，剩余备份下轮继续。
+- `maxPrunePerTurn: 1` 时只删 1 份并留 `prune-limit` 日志，没删完的仍在本轮催模型接手；自动 prune 不跨轮续跑。
+- 备份边界 mtime 并列时整组保留、不借字典序删新；保留备份与原件缺失的备份不再被临时段重复催删；长后缀 `.bak-autodetect-…`、无扩展名 `tmp-*`、`cd .agent-tmp` 与 Windows 混合大小写家族都有专门反例（见 `test/regress.mjs` R1–R8）。
 
 ### 真实桌面验收
 

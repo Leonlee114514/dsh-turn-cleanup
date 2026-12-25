@@ -319,8 +319,8 @@ await scenario('6 子会话 subagent', {
 }
 
 // 10 备份 prune + 原件缺失 → 备份保留逻辑整族不管，一条都不删
-// 注意：本轮写过的 .bak-* 本身仍会被通道 2 当临时件报出来（模式命中），
-// 所以这里断言的是「备份段不出现、一份都不删」，不是「完全不 steer」。
+// 备份通道启用时，备份家族成员只归备份通道：原件缺失时它保守地既不删也不报。
+// 旧实现还会让通道 2 以 *.bak-* 把本轮碰过的 .bak-v0 当临时件催删，那是双通道误判。
 {
   const root = base + '/s10'
   const names = await makeFamily(root, 'gone.txt', 6, { withOriginal: false })
@@ -328,13 +328,15 @@ await scenario('6 子会话 subagent', {
   const r = await scenario('10 prune 原件缺失 6 份 keep=3', {
     root,
     recorded: ['gone.txt.bak-v0'],
-    expectSteer: true, // 通道 2 把 .bak-v0 当临时件报出，这是预期行为
+    expectSteer: false,
     config: { backupRetention: { keep: 3, mode: 'prune' }, messageLocale: 'zh' }
   })
   const text = r.steered[0]?.content[0].text ?? ''
   const alive = []
   for (const n of names) if (await exists(join(root, n))) alive.push(n)
   check('10 原件缺失 · 一份都没删', alive.length === 6, `alive=${alive.length}/6`)
+  check('10 原件缺失 · 不进临时段也不催删', r.steers === 0 && !text.includes('收尾前清场'),
+    `steers=${r.steers} text=${text.slice(0, 40) || '(empty)'}`)
   check('10 原件缺失 · 备份段不出现（无参照物不催删）', !text.includes('备份超量'), text.slice(0, 40))
 }
 
